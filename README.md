@@ -79,6 +79,15 @@ Each server has its own queue. Control commands only work for people in the bot'
 
 After pulling new commands, run `npm run deploy-commands` again so they show up in Discord (global commands can take a few minutes to appear).
 
+## Status messages
+
+Set `STATUS_WEBHOOK_URL` to a Discord webhook (Channel settings → Integrations → Webhooks) and the bot posts:
+
+- **"Mariotjie moet my shit fix!"** when it goes down: a redeploy or shutdown, a crash, a failed startup, or losing its Discord connection for good
+- **"✅ Ek is weer aan."** when it's back
+
+Both messages can be changed with `STATUS_OFFLINE_MESSAGE` and `STATUS_ONLINE_MESSAGE`. A hard kill (out of memory, the host dying) gives the bot no chance to say anything. To catch that too, point an uptime monitor at `/health`, which returns 503 whenever the bot isn't connected to Discord.
+
 ## Error Handling
 
 The bot includes comprehensive error handling for:
