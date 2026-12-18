@@ -5,7 +5,9 @@ const logger = require('../utils/logger');
 // YouTube extraction needs a JS runtime; Node is always present, so point yt-dlp at it.
 const YTDLP = process.env.YTDLP_PATH || 'yt-dlp';
 const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
-const BASE_ARGS = ['--no-playlist', '--no-warnings', '--js-runtimes', `node:${process.execPath}`];
+const BASE_ARGS = ['--no-warnings', '--js-runtimes', `node:${process.execPath}`];
+// Playlists longer than this are cut off, so a huge playlist or endless Mix can't flood the queue
+const MAX_PLAYLIST_SIZE = Number(process.env.MAX_PLAYLIST_SIZE) || 100;
 
 function run(args) {
   return new Promise((resolve, reject) => {
@@ -24,15 +26,51 @@ function run(args) {
 
 // Fetch basic video info (title, duration, page URL)
 async function getInfo(url) {
-  const json = await run(['--dump-single-json', url]);
+  const json = await run(['--no-playlist', '--dump-single-json', url]);
   const info = JSON.parse(json);
   return { title: info.title, duration: info.duration, url: info.webpage_url || url };
+}
+
+// Returns the playlist ID if the URL points at a playlist (?list=...), else null
+function getPlaylistId(url) {
+  try {
+    return new URL(url).searchParams.get('list');
+  } catch {
+    return null;
+  }
+}
+
+// Fetch a playlist's tracks without resolving each video (fast).
+// If the link points at a specific video in the playlist, start from that video.
+async function getPlaylist(url) {
+  const parsed = new URL(url);
+  const startVideoId = parsed.searchParams.get('v');
+
+  // Fetch a bit past the cap so a start video deeper in the list can still be found
+  const json = await run(['--flat-playlist', '--yes-playlist', '--playlist-end', String(MAX_PLAYLIST_SIZE * 2),
+    '--dump-single-json', url]);
+  const info = JSON.parse(json);
+
+  let entries = (info.entries || [])
+    .filter(e => e && e.id && !/^\[(private|deleted) video\]$/i.test(e.title || ''))
+    .map(e => ({
+      title: e.title || e.id,
+      duration: e.duration,
+      url: `https://www.youtube.com/watch?v=${e.id}`,
+      id: e.id,
+    }));
+
+  const startIndex = startVideoId ? entries.findIndex(e => e.id === startVideoId) : -1;
+  if (startIndex > 0) entries = entries.slice(startIndex);
+
+  const total = entries.length;
+  return { title: info.title, tracks: entries.slice(0, MAX_PLAYLIST_SIZE), truncated: total > MAX_PLAYLIST_SIZE };
 }
 
 // Stream audio as Ogg/Opus: yt-dlp -> ffmpeg -> Discord.
 // Opus output means @discordjs/voice only demuxes; no native Opus encoder is needed.
 function createStream(url) {
-  const ytdlp = spawn(YTDLP, [...BASE_ARGS, '-f', 'bestaudio/best', '-o', '-', url], {
+  const ytdlp = spawn(YTDLP, [...BASE_ARGS, '--no-playlist', '-f', 'bestaudio/best', '-o', '-', url], {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const ffmpeg = spawn(FFMPEG, [
@@ -64,4 +102,4 @@ function createStream(url) {
   return { stream: ffmpeg.stdout, kill };
 }
 
-module.exports = { getInfo, createStream };
+module.exports = { getInfo, getPlaylistId, getPlaylist, createStream };

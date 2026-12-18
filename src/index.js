@@ -5,6 +5,7 @@ const logger = require('./utils/logger');
 const validateEnv = require('./config/env');
 const { loadCommands } = require('./handlers/commandHandler');
 const { loadEvents } = require('./handlers/eventHandler');
+const { notifyOffline } = require('./utils/statusNotifier');
 
 // Validate environment variables
 validateEnv();
@@ -12,11 +13,6 @@ validateEnv();
 // Initialize Express app
 const app = express();
 const port = process.env.PORT || 3000;
-
-// Health check endpoint
-app.get('/health', (req, res) => {
-  res.json({ status: 'ok' });
-});
 
 // Initialize Discord client
 const client = new Client({
@@ -26,10 +22,24 @@ const client = new Client({
   ]
 });
 
+// Health check: 503 while the bot isn't connected to Discord, so an uptime monitor can catch it
+app.get('/health', (req, res) => {
+  const ready = client.isReady();
+  res.status(ready ? 200 : 503).json({ status: ready ? 'ok' : 'disconnected' });
+});
+
+// Post the offline message, then exit. A non-zero code makes Railway restart the bot.
+async function shutdown(reason, code) {
+  await notifyOffline(reason);
+  await client.destroy().catch(() => {});
+  process.exit(code);
+}
+
 // Global error handling
 process.on('uncaughtException', (error) => {
   logger.error('Uncaught Exception:', error);
-  // Optionally, you might want to gracefully shutdown here
+  // The process is in an unknown state after this, so restart rather than limp on
+  shutdown(`uncaught exception: ${error.message}`, 1);
 });
 
 process.on('unhandledRejection', (reason) => {
@@ -38,12 +48,21 @@ process.on('unhandledRejection', (reason) => {
 
 // Graceful shutdown (Railway sends SIGTERM on redeploy)
 for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.on(signal, async () => {
+  process.on(signal, () => {
     logger.info(`${signal} received, shutting down`);
-    await client.destroy();
-    process.exit(0);
+    shutdown(signal, 0);
   });
 }
+
+// Discord connection lost for good (discord.js has given up reconnecting)
+client.on('shardDisconnect', (event, shardId) => {
+  logger.error(`Shard ${shardId} disconnected for good (code ${event.code})`);
+  shutdown(`Discord disconnected (code ${event.code})`, 1);
+});
+client.on('invalidated', () => {
+  logger.error('Discord session invalidated');
+  shutdown('Discord session invalidated', 1);
+});
 
 // Initialize collections
 client.commands = new Collection();
@@ -63,6 +82,6 @@ client.commands = new Collection();
     await client.login(process.env.DISCORD_TOKEN);
   } catch (error) {
     logger.error('Error during initialization:', error);
-    process.exit(1);
+    await shutdown(`startup failed: ${error.message}`, 1);
   }
 })(); 

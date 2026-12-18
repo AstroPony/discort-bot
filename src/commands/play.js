@@ -1,125 +1,79 @@
 const { SlashCommandBuilder } = require('discord.js');
-const {
-  joinVoiceChannel,
-  getVoiceConnection,
-  createAudioPlayer,
-  createAudioResource,
-  entersState,
-  AudioPlayerStatus,
-  VoiceConnectionStatus,
-  StreamType,
-} = require('@discordjs/voice');
-const { getInfo, createStream } = require('../config/ytdl');
+const { getInfo, getPlaylistId, getPlaylist } = require('../config/ytdl');
+const { GuildQueue, formatDuration } = require('../music/GuildQueue');
 const logger = require('../utils/logger');
-
-// One player per guild, so a new /play replaces the current song instead of
-// spawning a second player and leaking the old connection.
-const players = new Map();
-
-function getPlayer(guildId) {
-  let entry = players.get(guildId);
-  if (entry) return entry;
-
-  const player = createAudioPlayer();
-  entry = { player, kill: null };
-
-  player.on(AudioPlayerStatus.Playing, () => logger.info(`[${guildId}] playing`));
-  player.on(AudioPlayerStatus.Idle, () => {
-    logger.info(`[${guildId}] idle, leaving voice`);
-    entry.kill?.();
-    getVoiceConnection(guildId)?.destroy();
-    players.delete(guildId);
-  });
-  player.on('error', error => logger.error(`[${guildId}] audio player error: ${error.message}`));
-
-  players.set(guildId, entry);
-  return entry;
-}
-
-async function connect(interaction) {
-  const channel = interaction.member.voice.channel;
-  const guildId = interaction.guild.id;
-
-  let connection = getVoiceConnection(guildId);
-  if (!connection || connection.joinConfig.channelId !== channel.id) {
-    connection = joinVoiceChannel({
-      channelId: channel.id,
-      guildId,
-      adapterCreator: interaction.guild.voiceAdapterCreator,
-      selfDeaf: true,
-    });
-
-    connection.on('error', error => logger.error(`[${guildId}] voice connection error: ${error.message}`));
-
-    // Try to recover from brief disconnects (e.g. region moves); otherwise clean up.
-    connection.on(VoiceConnectionStatus.Disconnected, async () => {
-      try {
-        await Promise.race([
-          entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
-          entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
-        ]);
-      } catch {
-        logger.warn(`[${guildId}] voice disconnected, cleaning up`);
-        players.get(guildId)?.kill?.();
-        players.delete(guildId);
-        if (connection.state.status !== VoiceConnectionStatus.Destroyed) connection.destroy();
-      }
-    });
-  }
-
-  await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
-  return connection;
-}
 
 module.exports = {
   data: new SlashCommandBuilder()
     .setName('play')
-    .setDescription('Play a song from YouTube')
+    .setDescription('Play a YouTube song or playlist, or add it to the queue')
     .addStringOption(option =>
       option.setName('url')
-        .setDescription('The YouTube URL to play')
+        .setDescription('A YouTube video or playlist URL')
         .setRequired(true)),
 
   async execute(interaction) {
     await interaction.deferReply();
 
-    if (!interaction.inGuild() || !interaction.member.voice?.channel) {
+    const voiceChannel = interaction.inGuild() ? interaction.member.voice?.channel : null;
+    if (!voiceChannel) {
       return interaction.editReply('You need to be in a voice channel to use this command!');
+    }
+
+    const existing = GuildQueue.get(interaction.guild.id);
+    if (existing && existing.voiceChannelId !== voiceChannel.id) {
+      return interaction.editReply("I'm already playing in another voice channel. Join that one to add songs.");
     }
 
     const url = interaction.options.getString('url');
     logger.info(`Attempting to play URL: ${url}`);
 
-    let info;
+    // A playlist link queues the whole list; anything else is a single video
+    let tracks;
+    let playlist = null;
     try {
-      info = await getInfo(url);
+      if (getPlaylistId(url)) {
+        playlist = await getPlaylist(url);
+        tracks = playlist.tracks;
+        if (tracks.length === 0) return interaction.editReply("That playlist is empty, or all its videos are private.");
+      } else {
+        tracks = [await getInfo(url)];
+      }
     } catch (error) {
       logger.error(`Could not fetch info for ${url}: ${error.message}`);
-      return interaction.editReply(`Couldn't load that video: ${error.message}`);
+      return interaction.editReply(`Couldn't load that link: ${error.message}`);
     }
 
-    let connection;
+    let queue;
     try {
-      connection = await connect(interaction);
+      queue = await GuildQueue.getOrCreate(interaction);
     } catch (error) {
       logger.error(`Could not join voice: ${error.message}`);
-      getVoiceConnection(interaction.guild.id)?.destroy();
       return interaction.editReply("I couldn't join your voice channel. Check that I have Connect and Speak permissions.");
     }
 
-    const entry = getPlayer(interaction.guild.id);
-    const previousKill = entry.kill;
-    const { stream, kill } = createStream(info.url);
-    entry.kill = kill;
+    const requestedBy = interaction.user.toString();
+    const wasPlaying = Boolean(queue.current);
+    let firstPosition;
+    tracks.forEach((info, i) => {
+      // The reply covers the song that starts right away; later songs are announced in the channel
+      const announce = wasPlaying || i > 0;
+      const position = queue.enqueue({ ...info, requestedBy, announce });
+      if (i === 0) firstPosition = position;
+    });
 
-    const resource = createAudioResource(stream, { inputType: StreamType.OggOpus });
-    connection.subscribe(entry.player);
-    entry.player.play(resource);
-    // Kill the old song's processes only after the new one has taken over,
-    // so its stream ending doesn't trip the Idle handler.
-    previousKill?.();
+    const first = tracks[0];
+    const length = formatDuration(first.duration);
+    if (!playlist) {
+      return interaction.editReply(firstPosition === 0
+        ? `▶️ Now playing: **${first.title}** (${length})`
+        : `➕ Added to the queue at #${firstPosition}: **${first.title}** (${length})`);
+    }
 
-    logger.info(`Starting playback of: ${info.title}`);
-    await interaction.editReply(`Now playing: **${info.title}**`);
+    const count = `${tracks.length} song${tracks.length === 1 ? '' : 's'}`;
+    const cut = playlist.truncated ? ` (capped at ${tracks.length})` : '';
+    await interaction.editReply(firstPosition === 0
+      ? `📃 Queued ${count} from **${playlist.title}**${cut}.\n▶️ Now playing: **${first.title}** (${length})`
+      : `📃 Added ${count} from **${playlist.title}**${cut} to the queue, starting at #${firstPosition}.`);
   },
 };
