@@ -68,7 +68,7 @@ Each rebuild pulls the latest yt-dlp. If YouTube playback breaks, redeploy first
 
 ## Commands
 
-- `/play <url>` - Play a song from YouTube, or add it to the queue if something is already playing
+- `/play <url>` - Play a YouTube video or playlist, or add it to the queue if something is already playing. A playlist link queues the whole list (up to `MAX_PLAYLIST_SIZE`, default 100), starting from the video in the link if there is one
 - `/skip` - Skip to the next song
 - `/pause` / `/resume` - Pause and resume the current song
 - `/nowplaying` - Show the current song

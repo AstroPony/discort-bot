@@ -1,15 +1,15 @@
 const { SlashCommandBuilder } = require('discord.js');
-const { getInfo } = require('../config/ytdl');
+const { getInfo, getPlaylistId, getPlaylist } = require('../config/ytdl');
 const { GuildQueue, formatDuration } = require('../music/GuildQueue');
 const logger = require('../utils/logger');
 
 module.exports = {
   data: new SlashCommandBuilder()
     .setName('play')
-    .setDescription('Play a song from YouTube, or add it to the queue')
+    .setDescription('Play a YouTube song or playlist, or add it to the queue')
     .addStringOption(option =>
       option.setName('url')
-        .setDescription('The YouTube URL to play')
+        .setDescription('A YouTube video or playlist URL')
         .setRequired(true)),
 
   async execute(interaction) {
@@ -28,12 +28,20 @@ module.exports = {
     const url = interaction.options.getString('url');
     logger.info(`Attempting to play URL: ${url}`);
 
-    let info;
+    // A playlist link queues the whole list; anything else is a single video
+    let tracks;
+    let playlist = null;
     try {
-      info = await getInfo(url);
+      if (getPlaylistId(url)) {
+        playlist = await getPlaylist(url);
+        tracks = playlist.tracks;
+        if (tracks.length === 0) return interaction.editReply("That playlist is empty, or all its videos are private.");
+      } else {
+        tracks = [await getInfo(url)];
+      }
     } catch (error) {
       logger.error(`Could not fetch info for ${url}: ${error.message}`);
-      return interaction.editReply(`Couldn't load that video: ${error.message}`);
+      return interaction.editReply(`Couldn't load that link: ${error.message}`);
     }
 
     let queue;
@@ -44,17 +52,28 @@ module.exports = {
       return interaction.editReply("I couldn't join your voice channel. Check that I have Connect and Speak permissions.");
     }
 
-    const track = {
-      ...info,
-      requestedBy: interaction.user.toString(),
-      // The reply covers the first song; songs that start later get announced in the channel
-      announce: Boolean(queue.current),
-    };
-    const position = queue.enqueue(track);
-    const length = formatDuration(track.duration);
+    const requestedBy = interaction.user.toString();
+    const wasPlaying = Boolean(queue.current);
+    let firstPosition;
+    tracks.forEach((info, i) => {
+      // The reply covers the song that starts right away; later songs are announced in the channel
+      const announce = wasPlaying || i > 0;
+      const position = queue.enqueue({ ...info, requestedBy, announce });
+      if (i === 0) firstPosition = position;
+    });
 
-    await interaction.editReply(position === 0
-      ? `▶️ Now playing: **${track.title}** (${length})`
-      : `➕ Added to the queue at #${position}: **${track.title}** (${length})`);
+    const first = tracks[0];
+    const length = formatDuration(first.duration);
+    if (!playlist) {
+      return interaction.editReply(firstPosition === 0
+        ? `▶️ Now playing: **${first.title}** (${length})`
+        : `➕ Added to the queue at #${firstPosition}: **${first.title}** (${length})`);
+    }
+
+    const count = `${tracks.length} song${tracks.length === 1 ? '' : 's'}`;
+    const cut = playlist.truncated ? ` (capped at ${tracks.length})` : '';
+    await interaction.editReply(firstPosition === 0
+      ? `📃 Queued ${count} from **${playlist.title}**${cut}.\n▶️ Now playing: **${first.title}** (${length})`
+      : `📃 Added ${count} from **${playlist.title}**${cut} to the queue, starting at #${firstPosition}.`);
   },
 };
